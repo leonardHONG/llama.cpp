@@ -445,6 +445,8 @@ static std::string var_to_str(ggml_prec prec) {
     switch (prec) {
         case GGML_PREC_F32:  return "f32";
         case GGML_PREC_BF16: return "bf16";
+        case GGML_PREC_Q8:   return "q8";
+        case GGML_PREC_Q4:   return "q4";
         default:             return "def";
     }
 }
@@ -1340,6 +1342,13 @@ struct test_case {
     }
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
     virtual bool use_weight_context() { return false; }
+    virtual bool use_weight_context_sentinels() { return true; }
+    virtual ggml_backend_buffer_type_t weight_buffer_type(ggml_backend_t backend) {
+        return ggml_backend_get_default_buffer_type(backend);
+    }
+    virtual void initialize_weight_tensors(ggml_backend_t /*backend*/, ggml_context * ctx_weights) {
+        initialize_tensors(ctx_weights);
+    }
 
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;
@@ -1447,7 +1456,7 @@ struct test_case {
 
         // pre-graph sentinel
         add_sentinel(ctx.get());
-        if (ctx_weights) {
+        if (ctx_weights && use_weight_context_sentinels()) {
             add_sentinel(ctx_weights.get());
         }
 
@@ -1458,6 +1467,17 @@ struct test_case {
         if (!matches_filter(out, op_names_filter)) {
             //printf("  %s: skipping\n", op_desc(out).c_str());
             return test_status_t::SKIPPED;
+        }
+
+        ggml_backend_buffer_type_t weight_buft = nullptr;
+        if (ctx_weights) {
+            weight_buft = weight_buffer_type(backend1);
+            if (weight_buft == nullptr) {
+                test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test",
+                                   false, false, "weight buffer not supported");
+                print_test_result_locked(output_printer, result);
+                return test_status_t::NOT_SUPPORTED;
+            }
         }
 
         // check if the backends support the ops
@@ -1487,18 +1507,30 @@ struct test_case {
 
         // post-graph sentinel
         add_sentinel(ctx.get());
-        if (ctx_weights) {
+        if (ctx_weights && use_weight_context_sentinels()) {
             add_sentinel(ctx_weights.get());
         }
 
         ggml_backend_buffer_ptr buf_weights(nullptr);
         if (ctx_weights) {
-            buf_weights.reset(ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend1));
+            buf_weights.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_weights.get(), weight_buft));
             if (buf_weights == NULL) {
                 printf("failed to allocate weight tensors [%s] ", ggml_backend_name(backend1));
                 return test_status_t::FAIL;
             }
             ggml_backend_buffer_set_usage(buf_weights.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            if (weight_buft != ggml_backend_get_default_buffer_type(backend1)) {
+                for (ggml_context * check_ctx : { ctx_weights.get(), ctx.get() }) {
+                    for (ggml_tensor * t = ggml_get_first_tensor(check_ctx); t != NULL; t = ggml_get_next_tensor(check_ctx, t)) {
+                        if (!ggml_backend_supports_op(backend1, t)) {
+                            test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test",
+                                               false, false, "not supported (weight buft)");
+                            print_test_result_locked(output_printer, result);
+                            return test_status_t::NOT_SUPPORTED;
+                        }
+                    }
+                }
+            }
         }
 
         // allocate
@@ -1520,7 +1552,7 @@ struct test_case {
         // randomize tensors
         initialize_tensors(ctx.get());
         if (ctx_weights) {
-            initialize_tensors(ctx_weights.get());
+            initialize_weight_tensors(backend1, ctx_weights.get());
         }
 
         // compare
@@ -1659,6 +1691,17 @@ struct test_case {
             return true;
         }
 
+        ggml_backend_buffer_type_t weight_buft = nullptr;
+        if (ctx_weights) {
+            weight_buft = weight_buffer_type(backend);
+            if (weight_buft == nullptr) {
+                test_result result(ggml_backend_name(backend), current_op_name, vars(), "perf",
+                                   false, false, "weight buffer not supported");
+                output_printer->print_test_result(result);
+                return true;
+            }
+        }
+
         if (!ggml_backend_supports_op(backend, out)) {
             // Create test result for unsupported performance test
             test_result result(ggml_backend_name(backend), current_op_name, vars(), "perf", false, false,
@@ -1671,7 +1714,7 @@ struct test_case {
 
         ggml_backend_buffer_ptr buf_weights(nullptr);
         if (ctx_weights) {
-            buf_weights.reset(ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend));
+            buf_weights.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_weights.get(), weight_buft));
             if (buf_weights == NULL) {
                 printf("failed to allocate weight tensors\n");
                 return false;
@@ -1690,7 +1733,7 @@ struct test_case {
         // randomize tensors
         initialize_tensors(ctx.get());
         if (ctx_weights) {
-            initialize_tensors(ctx_weights.get());
+            initialize_weight_tensors(backend, ctx_weights.get());
         }
 
         // build graph
@@ -1797,17 +1840,21 @@ struct test_case {
         };
         ggml_context_ptr ctx(ggml_init(params)); // smart ptr
         GGML_ASSERT(ctx);
+        const bool use_weights = use_weight_context();
+        ggml_context_ptr ctx_weights(use_weights ? ggml_init(params) : nullptr);
+        GGML_ASSERT(!use_weights || ctx_weights);
 
         gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
 
-        ggml_tensor * out = build_graph(ctx.get());
+        ggml_tensor * out = build_graph(ctx.get(), ctx_weights.get());
         current_op_name   = op_desc(out);
 
         if (!matches_filter(out, op_names_filter)) {
             return true;
         }
 
-        bool supported = ggml_backend_supports_op(backend, out);
+        bool supported = (!use_weights || weight_buffer_type(backend) != nullptr) &&
+            ggml_backend_supports_op(backend, out);
 
         std::string device_desc = ggml_backend_dev_description(ggml_backend_get_device(backend));
         std::string backend_reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
@@ -7187,6 +7234,673 @@ struct test_mul_mat_compute_type : public test_mul_mat {
     }
 };
 
+static ggml_backend_buffer_type_t test_repacked_weight_buffer_type(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+        return nullptr;
+    }
+    auto get_extra_bufts = (ggml_backend_dev_get_extra_bufts_t)
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
+    if (get_extra_bufts != nullptr) {
+        for (ggml_backend_buffer_type_t * bufts = get_extra_bufts(dev);
+             bufts != nullptr && *bufts != nullptr; ++bufts) {
+            const char * name = ggml_backend_buft_name(*bufts);
+            if (strstr(name, "_Repacked") != nullptr || strstr(name, "_REPACK") != nullptr) {
+                return *bufts;
+            }
+        }
+    }
+    return nullptr;
+}
+
+struct test_repacked_mul_mat : public test_case {
+    const ggml_type type;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+
+    const ggml_type input_type;
+    const ggml_prec prec;
+    const bool per_channel;
+    const ggml_type dst_type;
+
+    test_repacked_mul_mat(int64_t m, int64_t n, int64_t k, ggml_type input_type = GGML_TYPE_F32,
+            ggml_prec prec = GGML_PREC_UNDEFINED, bool per_channel = false, ggml_type dst_type = GGML_TYPE_F32,
+            ggml_type type = GGML_TYPE_NVFP4) :
+        type(type), m(m), n(n), k(k), input_type(input_type), prec(prec), per_channel(per_channel), dst_type(dst_type) {
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR8(type, input_type, m, n, k, prec, per_channel, dst_type);
+    }
+
+    double max_nmse_err() override {
+        return 4e-2;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * m * n * k;
+    }
+
+    bool use_weight_context() override {
+        return true;
+    }
+
+    bool use_weight_context_sentinels() override {
+        return false;
+    }
+
+    ggml_backend_buffer_type_t weight_buffer_type(ggml_backend_t backend) override {
+        return test_repacked_weight_buffer_type(backend);
+    }
+
+    ggml_tensor * mul_mat(ggml_context * ctx, ggml_tensor * weight, ggml_tensor * input, ggml_tensor * scale) {
+        ggml_set_compute_type(ctx, dst_type);
+        ggml_tensor * out = ggml_mul_mat_ext(ctx, weight, input, scale, nullptr);
+        ggml_set_compute_type(ctx, GGML_TYPE_F32);
+        ggml_prec_set_src(out, prec, 1);
+        return out;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_ASSERT(ctx_weights != nullptr);
+        ggml_tensor * weight = ::ggml_new_tensor_2d(ctx_weights, type, k, m);
+        ggml_set_name(weight, "weight");
+        ggml_tensor * scale = type == GGML_TYPE_NVFP4 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, per_channel ? m : 1) : nullptr;
+        ggml_tensor * input = ggml_new_tensor_2d(ctx, input_type, k, n);
+        ggml_set_name(input, "input");
+        ggml_tensor * out = mul_mat(ctx, weight, input, scale);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_REPACK";
+    }
+};
+
+struct test_repacked_mul_mat_compare : public test_repacked_mul_mat {
+    ggml_tensor * pair_output = nullptr;
+    std::vector<uint8_t> weight_data;
+
+    using test_repacked_mul_mat::test_repacked_mul_mat;
+
+    double max_nmse_err() override {
+        if (dst_type == GGML_TYPE_BF16) {
+            return 2e-3;
+        }
+        // Native NVFP4 at 9..24 cols and k >= 2048 uses few-row MMQ (W4A8) unless prec_src1 is set, while repacked uses MMQ (W4A4).
+        if (type == GGML_TYPE_NVFP4 && prec == GGML_PREC_UNDEFINED && k >= 2048 && n >= 9 && n <= 24) {
+            return 4e-2;
+        }
+        return n == 1 && input_type == GGML_TYPE_F32 ? 1e-3 : 1e-5;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_REPACK_CMP";
+    }
+
+    double err(const float * a, const float * b, size_t count) override {
+        if (count != size_t(ggml_nelements(pair_output))) {
+            return nmse(a, b, count);
+        }
+        return nmse(a, a + count / 2, count / 2);
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 4 * m * n * k;
+    }
+
+    bool run_whole_graph() override {
+        return true;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        GGML_ASSERT(pair_output != nullptr);
+        std::vector<ggml_tensor *> nodes = { pair_output };
+        nodes.insert(nodes.end(), sentinels.begin(), sentinels.end());
+        return nodes;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        ggml_tensor * weight_native = ggml_get_tensor(ctx, "weight_native");
+        if (weight_native != nullptr) {
+            test_case::initialize_tensors(ctx);
+            weight_data.resize(ggml_nbytes(weight_native));
+            ggml_backend_tensor_get(weight_native, weight_data.data(), 0, weight_data.size());
+            return;
+        }
+
+        ggml_tensor * weight_repacked = ggml_get_tensor(ctx, "weight_repacked");
+        GGML_ASSERT(weight_repacked != nullptr);
+        GGML_ASSERT(weight_data.size() == ggml_nbytes(weight_repacked));
+        ggml_backend_tensor_set(weight_repacked, weight_data.data(), 0, weight_data.size());
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_ASSERT(ctx_weights != nullptr);
+        ggml_tensor * weight_native   = ::ggml_new_tensor_2d(ctx, type, k, m);
+        ggml_tensor * weight_repacked = ::ggml_new_tensor_2d(ctx_weights, type, k, m);
+        ggml_set_name(weight_native, "weight_native");
+        ggml_set_name(weight_repacked, "weight_repacked");
+
+        ggml_tensor * scale = type == GGML_TYPE_NVFP4 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, per_channel ? m : 1) : nullptr;
+        ggml_tensor * input = ggml_new_tensor_2d(ctx, input_type, k, n);
+        ggml_set_name(input, "input");
+        ggml_tensor * native   = mul_mat(ctx, weight_native, input, scale);
+        ggml_tensor * repacked = mul_mat(ctx, weight_repacked, input, scale);
+        if (dst_type != GGML_TYPE_F32) {
+            native   = ggml_cast(ctx, native, GGML_TYPE_F32);
+            repacked = ggml_cast(ctx, repacked, GGML_TYPE_F32);
+        }
+        pair_output = ggml_concat(ctx, native, repacked, 1);
+        ggml_set_name(pair_output, "out");
+        return pair_output;
+    }
+};
+
+struct test_repacked_moe : public test_case {
+    const ggml_type type;
+    const int64_t tokens;
+    const bool ffn;
+    const bool merged;
+    const bool skip_all;
+    const ggml_prec prec;
+    const ggml_type dst_type;
+    static constexpr int experts = 5;
+    static constexpr int slots = 3;
+    static constexpr int hidden = 192;
+    static constexpr int width = 320;
+    ggml_tensor * output = nullptr;
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> weights;
+    bool roundtrip = true;
+
+    test_repacked_moe(ggml_type type, int64_t tokens, bool ffn, bool merged = false,
+            bool skip_all = false, ggml_prec prec = GGML_PREC_UNDEFINED, ggml_type dst_type = GGML_TYPE_F32) :
+        type(type), tokens(tokens), ffn(ffn), merged(merged), skip_all(skip_all), prec(prec), dst_type(dst_type) {
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(type, tokens, ffn, merged, skip_all, prec, dst_type);
+    }
+
+    std::string op_desc(ggml_tensor *) override {
+        return "MUL_MAT_ID_REPACK";
+    }
+
+    bool use_weight_context() override { return true; }
+    bool use_weight_context_sentinels() override { return false; }
+    bool run_whole_graph() override { return true; }
+
+    ggml_backend_buffer_type_t weight_buffer_type(ggml_backend_t backend) override {
+        return test_repacked_weight_buffer_type(backend);
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        auto nodes = sentinels;
+        nodes.push_back(output);
+        return nodes;
+    }
+
+    double max_nmse_err() override {
+        if (dst_type == GGML_TYPE_BF16) {
+            return 5e-3;
+        }
+        return ffn ? 1e-4 : 1e-5;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (!roundtrip) {
+            return 1.0;
+        }
+        if (n != size_t(ggml_nelements(output))) {
+            return nmse(a, b, n);
+        }
+        const size_t half = n / 2;
+        const int channels = ffn ? hidden : width;
+        for (size_t i = 0; i < half; ++i) {
+            const size_t row = i / channels;
+            const bool skipped = ffn ? row % 7 == 6 : row / slots % 7 == 6 || row % slots == 2;
+            if ((skip_all || skipped) && a[half + i] != 0.0f) {
+                return 1.0;
+            }
+        }
+        if (skip_all) {
+            return 0.0;
+        }
+        return nmse(a, a + half, half);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (ggml_tensor * ids = ggml_get_tensor(ctx, "ids")) {
+            test_case::initialize_tensors(ctx);
+            std::vector<int32_t> data(ggml_nelements(ids), -1);
+            for (int t = 0; t < tokens && !skip_all; ++t) {
+                if (t % 7 != 6) {
+                    data[t * (slots + 1) + 1] = experts - 1;
+                    data[t * (slots + 1) + 2] = t % 4 == 0 ? 1 : experts - 1;
+                }
+            }
+            ggml_backend_tensor_set(ids, data.data(), 0, ggml_nbytes(ids));
+            init_tensor_uniform(ggml_get_tensor(ctx, "input"), -0.25f, 0.25f);
+            return;
+        }
+        for (const auto & pair : weights) {
+            const size_t size  = ggml_nbytes(pair.first);
+            const size_t split = pair.first->nb[2] + 1;
+            std::vector<uint8_t> data(size), check(size);
+            ggml_backend_tensor_get(pair.first, data.data(), 0, size);
+            ggml_backend_tensor_set(pair.second, data.data() + split, split, size - split);
+            ggml_backend_tensor_set(pair.second, data.data(), 0, split);
+            ggml_backend_tensor_get(pair.second, check.data(), 0, size);
+            roundtrip = roundtrip && data == check;
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        weights.clear();
+        roundtrip = true;
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, slots + 1, tokens);
+        ggml_set_name(ids, "ids");
+        ids = ggml_view_2d(ctx, ids, slots, tokens, ids->nb[1], sizeof(int32_t));
+        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hidden, 1, tokens);
+        ggml_set_name(input, "input");
+        ggml_tensor * router = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, slots, tokens);
+
+        std::vector<ggml_tensor *> scales, biases;
+        auto build = [&](bool packed) {
+            int index = 0;
+            auto projection = [&](ggml_tensor * x, int n, ggml_type out_t = GGML_TYPE_F32) {
+                if (!packed) {
+                    weights.emplace_back(ggml_new_tensor_3d(ctx, type, x->ne[0], n, experts),
+                                         ::ggml_new_tensor_3d(ctx_weights, type, x->ne[0], n, experts));
+                    scales.push_back(type == GGML_TYPE_NVFP4 ?
+                        (ffn ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, experts) :
+                               ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, experts)) : nullptr);
+                    biases.push_back(ffn ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, experts) : nullptr);
+                }
+                ggml_tensor * w = packed ? weights[index].second : weights[index].first;
+                ggml_set_compute_type(ctx, out_t);
+                ggml_tensor * y = ggml_mul_mat_id_ext(ctx, w, x, ids, scales[index], nullptr);
+                ggml_set_compute_type(ctx, GGML_TYPE_F32);
+                ggml_prec_set_src(y, prec, 1);
+                ggml_tensor * bias = biases[index++];
+                return bias ? ggml_add_id(ctx, y, bias, ids) : y;
+            };
+            ggml_tensor * gate = projection(input, merged ? 2 * width : width, ffn ? GGML_TYPE_F32 : dst_type);
+            if (!ffn) {
+                return dst_type != GGML_TYPE_F32 ? ggml_cast(ctx, gate, GGML_TYPE_F32) : gate;
+            }
+            ggml_tensor * up;
+            if (merged) {
+                up   = ggml_view_3d(ctx, gate, width, slots, tokens, gate->nb[1], gate->nb[2], width * sizeof(float));
+                gate = ggml_view_3d(ctx, gate, width, slots, tokens, gate->nb[1], gate->nb[2], 0);
+            } else {
+                up = projection(input, width);
+            }
+            ggml_tensor * glu = type == GGML_TYPE_MXFP4 ? ggml_swiglu_oai(ctx, gate, up, 1.5f, 4.0f) :
+                                                          ggml_swiglu_split(ctx, gate, up);
+            ggml_tensor * down = ggml_mul(ctx, projection(glu, hidden), router);
+            ggml_tensor * sum = nullptr;
+            for (int i = 0; i < slots; ++i) {
+                ggml_tensor * v = ggml_view_2d(ctx, down, hidden, tokens, down->nb[2], i * down->nb[1]);
+                sum = sum ? ggml_add(ctx, sum, v) : v;
+            }
+            return sum;
+        };
+        ggml_tensor * native = build(false);
+        ggml_tensor * packed = build(true);
+        output = ggml_concat(ctx, native, packed, ffn ? 1 : 2);
+        return output;
+    }
+};
+
+struct test_repacked_upload : public test_repacked_mul_mat_compare {
+    const bool reverse;
+    bool data_ok = true;
+
+    test_repacked_upload(int64_t n, bool reverse) :
+        test_repacked_mul_mat_compare(260, n, 576), reverse(reverse) {
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_REPACK_UPLOAD";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, m, n, k, reverse);
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return data_ok ? test_repacked_mul_mat_compare::err(a, b, n) : 1.0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out    = test_repacked_mul_mat_compare::build_graph(ctx, ctx_weights);
+        ggml_tensor * weight = ggml_get_tensor(ctx_weights, "weight_repacked");
+        ggml_tensor * alias  = ggml_view_tensor(ctx_weights, weight);
+        ggml_set_name(alias, "weight_alias");
+        ggml_tensor * copy   = ::ggml_new_tensor_2d(ctx_weights, type, k, m);
+        ggml_set_name(copy, "weight_copy");
+        out->src[1]->src[0]  = alias;
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (ggml_get_tensor(ctx, "weight_native") != nullptr) {
+            data_ok = true;
+            test_repacked_mul_mat_compare::initialize_tensors(ctx);
+            return;
+        }
+    }
+
+    void initialize_weight_tensors(ggml_backend_t backend, ggml_context * ctx) override {
+        ggml_tensor * weight = ggml_get_tensor(ctx, "weight_repacked");
+        ggml_tensor * alias  = ggml_get_tensor(ctx, "weight_alias");
+        ggml_tensor * copy   = ggml_get_tensor(ctx, "weight_copy");
+        GGML_ASSERT(weight != nullptr && alias != nullptr && copy != nullptr);
+        data_ok &= ggml_backend_supports_op(backend, weight) && ggml_backend_supports_op(backend, alias);
+        const size_t size    = weight_data.size();
+        const uint8_t * data = weight_data.data();
+        auto write = [&](ggml_tensor * dst, size_t begin, size_t end) {
+            ggml_backend_tensor_set(dst, data + begin, begin, end - begin);
+        };
+        auto check = [&](const ggml_tensor * src, size_t offset, const uint8_t * expected, size_t count) {
+            std::vector<uint8_t> actual(count);
+            ggml_backend_tensor_get(src, actual.data(), offset, count);
+            data_ok &= std::equal(actual.begin(), actual.end(), expected);
+        };
+
+        const std::array<size_t, 6> edges = {0, 1, ggml_type_size(type) + 3, size / 2 + 7, size - 1, size};
+        write(weight, size, size);
+        for (size_t i = 0; i < edges.size() - 1; ++i) {
+            const size_t j = reverse ? edges.size() - 2 - i : i;
+            write(i % 2 == 0 ? weight : alias, edges[j], edges[j + 1]);
+            if (i == 2) {
+                write(alias, edges[2] - 1, edges[3] + 1);
+            }
+            if (i == 0) {
+                write(alias, edges[j], edges[j + 1]);
+                check(alias, edges[j], data + edges[j], edges[j + 1] - edges[j]);
+                ggml_backend_tensor_copy(weight, copy);
+            } else {
+                write(copy, edges[j], edges[j + 1]);
+            }
+        }
+        check(weight, 0, data, size);
+        check(alias, 0, data, size);
+        check(copy, 0, data, size);
+
+        std::vector<uint8_t> expected = weight_data;
+        expected[1] ^= 1;
+        ggml_backend_tensor_set(alias, expected.data() + 1, 1, 1);
+        check(weight, 0, expected.data(), size);
+        ggml_backend_tensor_memset(weight, 0, 3, 9);
+        std::fill(expected.begin() + 3, expected.begin() + 12, 0);
+        check(alias, 0, expected.data(), size);
+        write(weight, 0, size);
+
+        const size_t row_size = ggml_row_size(type, k);
+        constexpr size_t width = 7;
+        constexpr size_t pitch = 13;
+        constexpr size_t rows  = 3;
+        std::vector<uint8_t> patch(rows * pitch, 0x55);
+        expected = weight_data;
+        for (size_t i = 0; i < rows; ++i) {
+            for (size_t j = 0; j < width; ++j) {
+                patch[i * pitch + j] = data[i * row_size + j + 1] ^ 1;
+                expected[i * row_size + j + 1] = patch[i * pitch + j];
+            }
+        }
+        std::vector<uint8_t> result(rows * pitch, 0x55);
+        ggml_backend_tensor_set_2d(alias, patch.data(), 1, width, rows, row_size, pitch);
+        ggml_backend_tensor_get_2d(weight, result.data(), 1, width, rows, row_size, pitch);
+        data_ok &= result == patch;
+        check(weight, 0, expected.data(), size);
+
+        const size_t offsets[] = { 0, 0 };
+        const size_t lengths[] = { width, width };
+        const size_t inputs[]  = { 0, pitch };
+        ggml_tensor * same[]   = { weight, weight };
+        ggml_backend_tensor_set_n(same, patch.data(), offsets, lengths, inputs, 2);
+        check(alias, 0, patch.data() + pitch, width);
+
+        ggml_backend_buffer_clear(weight->buffer, 0x55);
+        expected.assign(size, 0x55);
+        check(weight, 0, expected.data(), size);
+        check(copy, 0, expected.data(), size);
+
+        ggml_backend_buffer_clear(weight->buffer, 0);
+        expected.assign(size, 0);
+        check(alias, 0, expected.data(), size);
+        check(copy, 0, expected.data(), size);
+        ggml_backend_buffer_reset(weight->buffer);
+        for (ggml_tensor * t : {weight, alias, copy}) {
+            GGML_ASSERT(ggml_backend_buffer_init_tensor(weight->buffer, t) == GGML_STATUS_SUCCESS);
+        }
+        ggml_backend_tensor_set_2d(copy, data, 0, row_size, m, row_size, row_size);
+        check(copy, 0, data, size);
+        ggml_backend_buffer_clear(weight->buffer, 0);
+        // Unaligned async chunked upload + download (simulates Direct I/O and MoE cache partial transfers)
+        constexpr size_t async_chunk = 101;
+        for (size_t done = 0; done < size; done += async_chunk) {
+            const size_t chunk = std::min(async_chunk, size - done);
+            ggml_backend_tensor_set_async(backend, alias, data + done, done, chunk);
+        }
+        std::vector<uint8_t> async_out(size, 0);
+        for (size_t done = 0; done < size; done += async_chunk) {
+            const size_t chunk = std::min(async_chunk, size - done);
+            ggml_backend_tensor_get_async(backend, weight, async_out.data() + done, done, chunk);
+        }
+        ggml_backend_synchronize(backend);
+        data_ok &= async_out == weight_data;
+
+        ggml_backend_tensor_copy(weight, copy);
+        check(copy, 0, data, size);
+
+        const ggml_tensor * copy_src[] = {weight};
+        ggml_tensor *       copy_dst[] = {pair_output->src[0]->src[0]};
+        ggml_backend_tensor_copy_n(copy_src, copy_dst, 1);
+        check(copy_dst[0], 0, data, size);
+    }
+};
+
+struct test_repacked_expert_slice : public test_case {
+    const ggml_type type;
+    const int64_t   tokens;
+    const bool      view_2d_single;
+    static constexpr int experts = 4;
+    static constexpr int m       = 132;
+    static constexpr int k       = 320;
+    ggml_tensor * pair_output = nullptr;
+    std::vector<uint8_t> weight_data;
+    bool roundtrip_ok = true;
+
+    test_repacked_expert_slice(ggml_type type, int64_t tokens, bool view_2d_single) :
+        type(type), tokens(tokens), view_2d_single(view_2d_single) {
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, tokens, view_2d_single);
+    }
+
+    std::string op_desc(ggml_tensor *) override {
+        return "MUL_MAT_REPACK_SLICE";
+    }
+
+    bool use_weight_context() override { return true; }
+    bool use_weight_context_sentinels() override { return false; }
+    bool run_whole_graph() override { return true; }
+
+    ggml_backend_buffer_type_t weight_buffer_type(ggml_backend_t backend) override {
+        return test_repacked_weight_buffer_type(backend);
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        std::vector<ggml_tensor *> nodes = { pair_output };
+        nodes.insert(nodes.end(), sentinels.begin(), sentinels.end());
+        return nodes;
+    }
+
+    double max_nmse_err() override {
+        return 1e-5;
+    }
+
+    double err(const float * a, const float * b, size_t count) override {
+        if (!roundtrip_ok) {
+            return 1.0;
+        }
+        if (count != size_t(ggml_nelements(pair_output))) {
+            return nmse(a, b, count);
+        }
+        return nmse(a, a + count / 2, count / 2);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (ggml_tensor * w_nat = ggml_get_tensor(ctx, "w3d_native")) {
+            roundtrip_ok = true;
+            test_case::initialize_tensors(ctx);
+            if (ggml_tensor * ids = ggml_get_tensor(ctx, "ids")) {
+                std::vector<int32_t> id_vals(ggml_nelements(ids));
+                for (size_t i = 0; i < id_vals.size(); ++i) {
+                    id_vals[i] = int32_t(i % 2);
+                }
+                ggml_backend_tensor_set(ids, id_vals.data(), 0, ggml_nbytes(ids));
+            }
+            weight_data.resize(ggml_nbytes(w_nat));
+            ggml_backend_tensor_get(w_nat, weight_data.data(), 0, weight_data.size());
+        }
+    }
+
+    void initialize_weight_tensors(ggml_backend_t backend, ggml_context * ctx) override {
+        ggml_tensor * w_rep = ggml_get_tensor(ctx, "w3d_repacked");
+        GGML_ASSERT(w_rep != nullptr && ggml_nbytes(w_rep) == weight_data.size());
+        const size_t slice_bytes = w_rep->nb[2];
+        // Upload expert slices one by one via async partial transfers (MoE cache slot-fill pattern)
+        for (int e = experts - 1; e >= 0; --e) {
+            ggml_backend_tensor_set_async(
+                backend, w_rep, weight_data.data() + size_t(e) * slice_bytes, size_t(e) * slice_bytes, slice_bytes);
+        }
+        ggml_backend_synchronize(backend);
+        std::vector<uint8_t> check(weight_data.size(), 0);
+        ggml_backend_tensor_get(w_rep, check.data(), 0, check.size());
+        roundtrip_ok = check == weight_data;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w_nat = ggml_new_tensor_3d(ctx, type, k, m, experts);
+        ggml_tensor * w_rep = ::ggml_new_tensor_3d(ctx_weights, type, k, m, experts);
+        ggml_set_name(w_nat, "w3d_native");
+        ggml_set_name(w_rep, "w3d_repacked");
+
+        if (view_2d_single) {
+            ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, tokens);
+            ggml_tensor * scale = type == GGML_TYPE_NVFP4 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : nullptr;
+            ggml_tensor * v_nat = ggml_view_2d(ctx, w_nat, k, m, w_nat->nb[1], 2 * w_nat->nb[2]);
+            ggml_tensor * v_rep = ggml_view_2d(ctx, w_rep, k, m, w_rep->nb[1], 2 * w_rep->nb[2]);
+            ggml_tensor * y_nat = ggml_mul_mat_ext(ctx, v_nat, x, scale, nullptr);
+            ggml_tensor * y_rep = ggml_mul_mat_ext(ctx, v_rep, x, scale, nullptr);
+            pair_output = ggml_concat(ctx, y_nat, y_rep, 1);
+            return pair_output;
+        }
+
+        ggml_tensor * x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, tokens);
+        ggml_tensor * ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, tokens);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * scale = type == GGML_TYPE_NVFP4 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2) : nullptr;
+        ggml_tensor * v_nat = ggml_view_3d(ctx, w_nat, k, m, 2, w_nat->nb[1], w_nat->nb[2], 1 * w_nat->nb[2]);
+        ggml_tensor * v_rep = ggml_view_3d(ctx, w_rep, k, m, 2, w_rep->nb[1], w_rep->nb[2], 1 * w_rep->nb[2]);
+        ggml_tensor * y_nat = ggml_mul_mat_id_ext(ctx, v_nat, x, ids, scale, nullptr);
+        ggml_tensor * y_rep = ggml_mul_mat_id_ext(ctx, v_rep, x, ids, scale, nullptr);
+        pair_output = ggml_concat(ctx, y_nat, y_rep, 2);
+        return pair_output;
+    }
+};
+
+struct test_repacked_mul_mat_fusion : public test_repacked_mul_mat_compare {
+    const ggml_glu_op glu_op;
+    const bool with_bias;
+    std::vector<uint8_t> gate_data;
+
+    test_repacked_mul_mat_fusion(ggml_glu_op glu_op, bool with_bias, bool per_channel, int64_t n = 1,
+            int64_t m = 257, ggml_prec prec = GGML_PREC_UNDEFINED) :
+        test_repacked_mul_mat_compare(m, n, 576, GGML_TYPE_F32, prec, per_channel), glu_op(glu_op), with_bias(with_bias) {
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR8(type, glu_op, with_bias, per_channel, m, n, k, prec);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_REPACK_FUSION";
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        return 2 * test_repacked_mul_mat_compare::op_flops(t);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_repacked_mul_mat_compare::initialize_tensors(ctx);
+        if (ggml_tensor * native = ggml_get_tensor(ctx, "gate_native")) {
+            gate_data.resize(ggml_nbytes(native));
+            ggml_backend_tensor_get(native, gate_data.data(), 0, gate_data.size());
+            init_tensor_uniform(ggml_get_tensor(ctx, "gate_scale"), 0.25f, 0.5f);
+            init_tensor_uniform(ggml_get_tensor(ctx, "up_scale"), 1.5f, 2.0f);
+        } else {
+            ggml_tensor * gate = ggml_get_tensor(ctx, "gate_repacked");
+            GGML_ASSERT(gate && gate_data.size() == ggml_nbytes(gate));
+            ggml_backend_tensor_set(gate, gate_data.data(), 0, gate_data.size());
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * input      = ggml_new_tensor_2d(ctx, input_type, k, n);
+        ggml_tensor * gate_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, per_channel ? m : 1);
+        ggml_tensor * up_scale   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, per_channel ? m : 1);
+        ggml_set_name(gate_scale, "gate_scale");
+        ggml_set_name(up_scale, "up_scale");
+        ggml_tensor * gate_bias = with_bias ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m) : nullptr;
+        ggml_tensor * up_bias   = with_bias ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m) : nullptr;
+
+        auto build = [&](ggml_context * weights, const char * up_name, const char * gate_name) {
+            ggml_tensor * up   = ::ggml_new_tensor_2d(weights, type, k, m);
+            ggml_tensor * gate = ::ggml_new_tensor_2d(weights, type, k, m);
+            ggml_set_name(up, up_name);
+            ggml_set_name(gate, gate_name);
+            up   = mul_mat(ctx, up, input, up_scale);
+            gate = mul_mat(ctx, gate, input, gate_scale);
+            if (with_bias) {
+                up   = ggml_add(ctx, up, up_bias);
+                gate = ggml_add(ctx, gate, gate_bias);
+            }
+            return ggml_glu_split(ctx, gate, up, glu_op);
+        };
+        ggml_tensor * native   = build(ctx, "weight_native", "gate_native");
+        ggml_tensor * repacked = build(ctx_weights, "weight_repacked", "gate_repacked");
+        pair_output = ggml_concat(ctx, native, repacked, 1);
+        return pair_output;
+    }
+};
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     const ggml_type type_dst;
@@ -7851,6 +8565,56 @@ struct test_mul_mat_id_shared : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         init_mul_mat_id_tensors(ctx, 8, skip);
+    }
+};
+
+struct test_repacked_mul_mat_id_shared : public test_mul_mat_id_shared {
+    using test_mul_mat_id_shared::test_mul_mat_id_shared;
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_SHARED_REPACK"; }
+    bool use_weight_context() override { return true; }
+    bool use_weight_context_sentinels() override { return false; }
+    double max_nmse_err() override { return 5e-3; }
+
+    ggml_backend_buffer_type_t weight_buffer_type(ggml_backend_t backend) override {
+        return test_repacked_weight_buffer_type(backend);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_ASSERT(ctx_weights != nullptr);
+        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, n);
+        ggml_tensor * input_ids = ggml_reshape_3d(ctx, input, 512, 1, n);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, n);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * up = ::ggml_new_tensor_3d(ctx_weights, type, 512, 128, 8);
+        ggml_tensor * gate = ::ggml_new_tensor_3d(ctx_weights, type, 512, 128, 8);
+        ggml_tensor * shared_up = ::ggml_new_tensor_2d(ctx_weights, type, 512, 128);
+        ggml_tensor * shared_gate = ::ggml_new_tensor_2d(ctx_weights, type, 512, 128);
+        ggml_tensor * scale_up          = ggml_needs_scale(type) ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8) : nullptr;
+        ggml_tensor * scale_gate        = ggml_needs_scale(type) ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8) : nullptr;
+        ggml_tensor * scale_shared_up   = ggml_needs_scale(type) ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : nullptr;
+        ggml_tensor * scale_shared_gate = ggml_needs_scale(type) ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : nullptr;
+        ggml_set_compute_type(ctx, type_dst);
+        routed = ggml_swiglu_split(ctx,
+            ggml_mul_mat_id_ext(ctx, gate, input_ids, ids, scale_gate, nullptr),
+            ggml_mul_mat_id_ext(ctx, up, input_ids, ids, scale_up, nullptr));
+        shared = ggml_swiglu_split(ctx,
+            ggml_mul_mat_ext(ctx, shared_gate, input, scale_shared_gate, nullptr),
+            ggml_mul_mat_ext(ctx, shared_up, input, scale_shared_up, nullptr));
+        ggml_set_compute_type(ctx, GGML_TYPE_F32);
+        return ggml_add(ctx, routed, ggml_reshape_3d(ctx, shared, 128, 1, n));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (ggml_get_tensor(ctx, "ids") != nullptr) {
+            init_mul_mat_id_tensors(ctx, 8, skip);
+        } else {
+            test_case::initialize_tensors(ctx);
+        }
     }
 };
 
@@ -17335,6 +18099,58 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
 
+    for (ggml_type type : { GGML_TYPE_MXFP4, GGML_TYPE_NVFP4 }) {
+        for (int tokens : { 1, 4, 129 }) {
+            test_cases.emplace_back(new test_repacked_moe(type, tokens, false));
+            test_cases.emplace_back(new test_repacked_moe(type, tokens, true));
+            test_cases.emplace_back(new test_repacked_expert_slice(type, tokens, true));
+            test_cases.emplace_back(new test_repacked_expert_slice(type, tokens, false));
+        }
+        test_cases.emplace_back(new test_repacked_moe(type, 131, true, true));
+        test_cases.emplace_back(new test_repacked_moe(type, 128, false, false, true));
+        test_cases.emplace_back(new test_repacked_moe(type, 128, false, false, false, GGML_PREC_Q8));
+        test_cases.emplace_back(new test_repacked_moe(type, 65, false, false, false, GGML_PREC_UNDEFINED, GGML_TYPE_BF16));
+        test_cases.emplace_back(new test_repacked_mul_mat_id_shared(type, 1));
+        test_cases.emplace_back(new test_repacked_mul_mat_id_shared(type, 4, true));
+    }
+    test_cases.emplace_back(new test_repacked_mul_mat(256, 1, 512));
+    test_cases.emplace_back(new test_repacked_mul_mat(256, 256, 512));
+    test_cases.emplace_back(new test_repacked_mul_mat(257, 1, 576));
+    test_cases.emplace_back(new test_repacked_mul_mat(257, 8, 576));
+    test_cases.emplace_back(new test_repacked_mul_mat(260, 256, 576));
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(260, 256, 576));
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(260, 129, 576, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(260, 129, 576, GGML_TYPE_BF16, GGML_PREC_UNDEFINED, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(260, 257, 576, GGML_TYPE_F32, GGML_PREC_Q8));
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(260, 255, 576, GGML_TYPE_F32, GGML_PREC_Q4, true));
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(257, 1, 576, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(256, 1, 576, GGML_TYPE_F32, GGML_PREC_UNDEFINED, false, GGML_TYPE_F32, GGML_TYPE_MXFP4));
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(260, 129, 576, GGML_TYPE_F32, GGML_PREC_UNDEFINED, false, GGML_TYPE_F32, GGML_TYPE_MXFP4));
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(260, 129, 576, GGML_TYPE_F32, GGML_PREC_Q8, false, GGML_TYPE_F32, GGML_TYPE_MXFP4));
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(260, 1, 512));
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(260, 1, 4096));
+    for (int n : { 1, 2, 4, 6, 7, 8, 9, 16, 24, 25, 32 }) {
+        test_cases.emplace_back(new test_repacked_mul_mat_compare(260, n, 2048));
+        test_cases.emplace_back(new test_repacked_mul_mat_compare(260, n, 2048, GGML_TYPE_F32, GGML_PREC_Q4));
+    }
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(256, 16, 2048, GGML_TYPE_BF16, GGML_PREC_Q4));
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(4096, 512, 1024));
+    test_cases.emplace_back(new test_repacked_mul_mat_compare(320, 131, 1024));
+    for (int64_t n : { 1, 256 }) {
+        for (bool reverse : {false, true}) {
+            test_cases.emplace_back(new test_repacked_upload(n, reverse));
+        }
+    }
+    for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
+        test_cases.emplace_back(new test_repacked_mul_mat_fusion(glu_op, false, false));
+        test_cases.emplace_back(new test_repacked_mul_mat_fusion(glu_op, true, false));
+        test_cases.emplace_back(new test_repacked_mul_mat_fusion(glu_op, false, true));
+        test_cases.emplace_back(new test_repacked_mul_mat_fusion(glu_op, true, true));
+        test_cases.emplace_back(new test_repacked_mul_mat_fusion(glu_op, false, true, 129, 260));
+        test_cases.emplace_back(new test_repacked_mul_mat_fusion(glu_op, false, false, 256, 4096));
+        test_cases.emplace_back(new test_repacked_mul_mat_fusion(glu_op, false, false, 131, 320, GGML_PREC_Q8));
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -17390,6 +18206,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true, true)); // Qwen4-Exp, with the post gate chain
         test_cases.emplace_back(new test_dsv4_hc_post(2048, n_tokens, true, true, false)); // Qwen4-35B-A3B, sigmoid -> scale gate chain
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain
+    }
+
+    for (int n : { 1, 8, 16, 24, 32, 512, 2048 }) {
+        test_cases.emplace_back(new test_repacked_mul_mat(4096, n, 4096));
     }
 
     // Qwen3.8-Flash-Next pooled indexer prefill.

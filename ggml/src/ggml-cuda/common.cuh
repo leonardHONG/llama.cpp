@@ -276,3 +276,29 @@ static __device__ void no_device_code(
 #else
 #define NO_DEVICE_CODE //GGML_ABORT("NO_DEVICE_CODE not valid in host code.")
 #endif // __CUDA_ARCH__
+
+#define GGML_CUDA_REPACK_MIN_ROWS 64
+
+static inline const ggml_tensor * ggml_cuda_repack_root(const ggml_tensor * tensor) {
+    while (tensor && tensor->view_src) {
+        tensor = tensor->view_src;
+    }
+    return tensor;
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+bool ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_type_t buft);
+
+static inline bool ggml_cuda_is_repacked(const ggml_tensor * tensor) {
+    const ggml_tensor * root = ggml_cuda_repack_root(tensor);
+    return root && root->buffer && ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(root->buffer));
+}
+#else
+static inline bool ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_type_t) {
+    return false;
+}
+
+static inline bool ggml_cuda_is_repacked(const ggml_tensor *) {
+    return false;
+}
+#endif

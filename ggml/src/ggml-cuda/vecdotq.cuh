@@ -95,6 +95,31 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
 #endif
 }
 
+// Lookup 8 sequential 4-bit indices in q4 without even/odd de-interleaving: x holds elements 0..3, y holds elements 4..7.
+static __device__ __forceinline__ int2 get_int_from_table_16_linear(const uint32_t q4, const int8_t * table) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const uint32_t * table32 = (const uint32_t *) table;
+    uint32_t tmp[2];
+    const uint32_t low_high_selection_indices = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+#pragma unroll
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t shift = 16 * i;
+        const uint32_t low   = __byte_perm(table32[0], table32[1], q4 >> shift);
+        const uint32_t high  = __byte_perm(table32[2], table32[3], q4 >> shift);
+        tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
+    }
+    return make_int2(int(tmp[0]), int(tmp[1]));
+#else
+    int32_t out[2] = { 0, 0 };
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint8_t v = uint8_t(table[(q4 >> (4 * i)) & 0xF]);
+        out[i >> 2] |= int32_t(uint32_t(v) << (8 * (i & 3)));
+    }
+    return make_int2(out[0], out[1]);
+#endif
+}
+
 static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     // v is a 7 bit int, with the 8th sign being encodable as popcnt
     // with xor we can "correct" the bit instead of having to mask

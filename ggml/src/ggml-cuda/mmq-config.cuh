@@ -6,6 +6,8 @@
 #include "mmid.cuh"
 #include "quantize-types.cuh"
 
+#include <type_traits>
+
 #define MMQ_DP4A_MAX_BATCH_SIZE 64 // Max. batch size to use for dp4a MMQ kernels when FP16 tensor cores are available.
 #define MMQ_ITER_K             256
 #define MMQ_ITER_K_FP4         512
@@ -341,6 +343,21 @@ static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config
     return (txs.qs + txs.dm + txs.sc) * 4;
 }
 
+struct ggml_cuda_mmq_repacked_args {
+    const uint8_t * x_scales            = nullptr;
+    const uint8_t * gate_scales         = nullptr;
+    size_t          slice_stride        = 0;
+    int             scale_blocks_padded = 0;
+};
+
+struct ggml_cuda_mmq_no_repack {};
+
+template <bool repacked>
+using ggml_cuda_mmq_repack_param_t = std::conditional_t<
+    repacked,
+    ggml_cuda_mmq_repacked_args,
+    ggml_cuda_mmq_no_repack>;
+
 struct mmq_args {
     const char * x; ggml_type type_x; const int * y; const int32_t * ids_dst;
     const ggml_cuda_mm_id_tile_spec * tile_spec; void * dst; ggml_type type_dst; const float * y_scale;
@@ -350,6 +367,7 @@ struct mmq_args {
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
+    ggml_cuda_mmq_repacked_args repack = {};
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {

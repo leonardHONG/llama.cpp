@@ -158,7 +158,8 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
-    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+    const bool bad_padding_clear = !ggml_cuda_is_repacked(src0) &&
+                                   ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
                                    src0->view_src;
 
@@ -186,6 +187,18 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     }
 
     return use_mul_mat_vec_q;
+}
+
+static bool ggml_cuda_can_fuse_repacked(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    const bool up_packed   = ggml_cuda_is_repacked(up->src[0]);
+    const bool gate_packed = ggml_cuda_is_repacked(gate->src[0]);
+    if (!up_packed && !gate_packed) {
+        return true;
+    }
+    return up_packed && gate_packed &&
+        ggml_are_same_shape(up->src[0], gate->src[0]) &&
+        ggml_prec_get_src(up, 1) == ggml_prec_get_src(gate, 1) &&
+        ggml_is_contiguous(glu);
 }
 
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
@@ -224,6 +237,12 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     const ggml_tensor * input = up->src[1];
     const ggml_tensor * weight = up->src[0];
     const ggml_tensor * shared_weight = shared_up->src[0];
+    const bool repacked = ggml_cuda_is_repacked(weight);
+    if (ggml_cuda_is_repacked(gate->src[0]) != repacked ||
+        ggml_cuda_is_repacked(shared_weight) != repacked ||
+        ggml_cuda_is_repacked(shared_gate->src[0]) != repacked) {
+        return false;
+    }
     if (input->op != GGML_OP_RESHAPE || input->src[0] != shared_up->src[1] ||
             input->ne[1] != 1 || input->ne[3] != 1 || !ggml_is_contiguous(input) ||
             !ggml_is_contiguous(shared_up->src[1]) || !ggml_is_matrix(shared_up->src[1]) ||
@@ -282,7 +301,8 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
 
     // The padding of a compute-buffer weight that is a view cannot be cleared, see ggml_cuda_mul_mat.
     const auto bad_padding_clear = [](const ggml_tensor * x) {
-        return ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        return !ggml_cuda_is_repacked(x) &&
+            ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
             ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) && x->view_src;
     };
     const int device = ggml_cuda_get_device();
@@ -299,7 +319,10 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const bool    is_id     = up->op == GGML_OP_MUL_MAT_ID;
     const int64_t ncols     = is_id ? y->ne[2]    : y->ne[1];
     const int64_t nchannels = is_id ? x_up->ne[2] : y->ne[2]*y->ne[3];
-    const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
+    const bool    use_mmvq  = is_id
+        ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc)
+        : (ggml_cuda_should_use_mmvq(x_up->type, cc, ncols) &&
+           !(ggml_cuda_is_repacked(x_up) && ggml_cuda_repacked_prefer_mmq_fp4(x_up, ggml_prec_get_src(up, 1), cc, ncols)));
     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat; for MUL_MAT_ID the fused MMQ keeps the expert gate and up
     if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
         return false;
@@ -1104,8 +1127,9 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * glu      = cgraph->nodes[node_idx + 2];
 
         if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
-            // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
-            const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
+            // mmvq quantizes src1 into a pool buffer before writing dst; keep repacked conservative (no output/src1 overlap)
+            const bool src1_quantized = !ggml_cuda_is_repacked(ffn_up->src[0]) && !ggml_cuda_is_repacked(ffn_gate->src[0]) &&
+                !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
         }
@@ -2336,7 +2360,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n) && ggml_cuda_can_fuse_repacked(up_n, gate_n, glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate_n->src[0];
                 fusion_data.x_bias     = up_bias_tensor;
@@ -2381,6 +2405,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
+            if (!ggml_cuda_can_fuse_repacked(up, gate, glu)) {
+                continue;
+            }
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];

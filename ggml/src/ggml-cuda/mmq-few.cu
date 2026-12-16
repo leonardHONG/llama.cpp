@@ -1684,6 +1684,9 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 }
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
+    if (ggml_cuda_is_repacked(src0)) {
+        return false;
+    }
     if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != ggml_type_size(src1->type)) {
         return false;
     }

@@ -1420,8 +1420,8 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
     return buft_list;
 }
 
-// GPU: split if LLAMA_SPLIT_MODE_ROW -> GPU
-static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode split_mode, const float * tensor_split) {
+// GPU: split if LLAMA_SPLIT_MODE_ROW -> GPU extra -> GPU
+static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode split_mode, const float * tensor_split, bool use_extra_bufts) {
     buft_list_t buft_list;
 
     // add the device split buffer type if requested and available
@@ -1448,23 +1448,25 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
         }
     }
 
-    // add the device default buffer type
-    buft_list.emplace_back(dev, ggml_backend_dev_buffer_type(dev));
-
     // add the device extra buffer type (if any)
-    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
-    if (reg) {
-        auto ggml_backend_dev_get_extra_bufts_fn = (ggml_backend_dev_get_extra_bufts_t)
-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
+    if (use_extra_bufts) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        if (reg) {
+            auto ggml_backend_dev_get_extra_bufts_fn = (ggml_backend_dev_get_extra_bufts_t)
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
 
-        if (ggml_backend_dev_get_extra_bufts_fn) {
-            ggml_backend_buffer_type_t * extra_bufts = ggml_backend_dev_get_extra_bufts_fn(dev);
-            while (extra_bufts && *extra_bufts) {
-                buft_list.emplace_back(dev, *extra_bufts);
-                ++extra_bufts;
+            if (ggml_backend_dev_get_extra_bufts_fn) {
+                ggml_backend_buffer_type_t * extra_bufts = ggml_backend_dev_get_extra_bufts_fn(dev);
+                while (extra_bufts && *extra_bufts) {
+                    buft_list.emplace_back(dev, *extra_bufts);
+                    ++extra_bufts;
+                }
             }
         }
     }
+
+    // add the device default buffer type
+    buft_list.emplace_back(dev, ggml_backend_dev_buffer_type(dev));
 
     return buft_list;
 }
@@ -1532,43 +1534,6 @@ bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
     }
 
     return applied;
-}
-
-void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model) {
-    std::vector<std::string> tensor_names;
-    if (!ml.get_arr(LLM_KV_GENERAL_TENSOR_EXTRA_NAME, tensor_names, false)) {
-        return;
-    }
-
-    const gguf_context * ctx = ml.metadata;
-    const std::string key = ml.llm_kv(LLM_KV_GENERAL_TENSOR_EXTRA_PREC_A4);
-    const int kid = gguf_find_key(ctx, key.c_str());
-    if (kid < 0 || gguf_get_kv_type(ctx, kid) != GGUF_TYPE_ARRAY || gguf_get_arr_type(ctx, kid) != GGUF_TYPE_BOOL) {
-        throw std::runtime_error(format("%s must be a bool array", key.c_str()));
-    }
-
-    const size_t n_values = gguf_get_arr_n(ctx, kid);
-    if (n_values != tensor_names.size()) {
-        throw std::runtime_error(format(
-            "%s tensor/value length mismatch (%zu vs %zu)",
-            key.c_str(), tensor_names.size(), n_values));
-    }
-
-    // tensors that can not use 4-bit activations, keep src1 at higher precision
-    const int8_t * values = (const int8_t *) gguf_get_arr_data(ctx, kid);
-    std::unordered_set<std::string> want;
-    for (size_t i = 0; i < n_values; ++i) {
-        if (values[i] == 0) {
-            want.insert(tensor_names[i]);
-        }
-    }
-
-    // resolve names to tensor pointers
-    for (const auto & [name, w] : model.tensors_by_name) {
-        if (want.count(name)) {
-            prec_src1.emplace(w, GGML_PREC_Q8);
-        }
-    }
 }
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -1858,8 +1823,14 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
         }
     }
 
-    // per-tensor activation precision policy
-    prec_policy.load(ml, *this);
+    if (!ml.tensor_prec_src1.empty()) {
+        for (const auto & [name, w] : tensors_by_name) {
+            const auto it = ml.tensor_prec_src1.find(name);
+            if (it != ml.tensor_prec_src1.end()) {
+                prec_policy.prec_src1.emplace(w, it->second);
+            }
+        }
+    }
 }
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
@@ -1905,9 +1876,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         __func__, load_mode_name);
 
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    // CPU extra buffers (e.g. CPU_REPACK) do not support get_tensor, so keep them off for user-initialized models
+    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts && ml.metadata_ptr != nullptr, params.no_host);
     for (const auto & dev : devices) {
-        buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
+        buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split, params.use_extra_bufts);
         // add CPU buffer types as a fallback
         buft_list.insert(buft_list.end(), pimpl->cpu_buft_list.begin(), pimpl->cpu_buft_list.end());
         pimpl->gpu_buft_list.emplace(dev.dev, std::move(buft_list));
@@ -1992,6 +1964,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         layers.resize(n_layer_all);
+
+        ml.load_tensor_precisions();
 
         // call the per-model loading function
         load_arch_tensors(ml);
@@ -2416,9 +2390,9 @@ void llama_model_base::load_tensors_hadamard() {
             }
 
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(weight->buffer);
-            // CPU extra buffer types (e.g. CPU_REPACK) only accept tensors they can repack
+            // CPU non-default and device extra buffer types only accept tensors they can repack
             if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
-                if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || llama_buft_is_extra(buft)) {
                     buft = ggml_backend_dev_buffer_type(dev);
                 }
             }

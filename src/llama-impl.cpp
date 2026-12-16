@@ -201,3 +201,19 @@ std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i, size_t m
             return gguf_data_to_str(type, gguf_get_val_data(ctx_gguf, i), 0);
     }
 }
+
+bool llama_buft_is_extra(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+    if (!dev || buft == ggml_backend_dev_buffer_type(dev)) {
+        return false;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto get_extra = reg ? (ggml_backend_dev_get_extra_bufts_t)
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
+    for (auto * extra = get_extra ? get_extra(dev) : nullptr; extra && *extra; ++extra) {
+        if (*extra == buft) {
+            return true;
+        }
+    }
+    return false;
+}

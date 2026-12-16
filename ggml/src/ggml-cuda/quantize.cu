@@ -229,7 +229,8 @@ __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
 // Quantizes 16 values divided by col_scale to E2M1 with the UE4M3 scale of the lowest squared error of 5 candidates, returns the scale code.
-// q0 and q1 get the 8 bytes of block_nvfp4: byte i holds the values i and i + 8 in its low and high nibble.
+// linear_nibbles=false writes block_nvfp4 split-8 order (i, i + 8); linear_nibbles=true writes linear order (2i, 2i + 1).
+template <bool linear_nibbles = false>
 static __device__ __forceinline__ uint8_t quantize_nvfp4_subblock(
         const float (&vals)[QK_NVFP4_SUB], const float col_scale, uint32_t & q0, uint32_t & q1) {
     const float inv_col_scale = col_scale > 0.0f ? 1.0f / col_scale : 0.0f;
@@ -311,10 +312,23 @@ static __device__ __forceinline__ uint8_t quantize_nvfp4_subblock(
     const float inv_scale = subblock_scale > 0.0f ? 0.5f / subblock_scale : 0.0f;
     const float s = inv_col_scale * inv_scale;
 
-    __nv_fp4x4_e2m1 q0_lo(make_float4(vals[0] * s, vals[8]  * s, vals[1] * s, vals[9]  * s));
-    __nv_fp4x4_e2m1 q0_hi(make_float4(vals[2] * s, vals[10] * s, vals[3] * s, vals[11] * s));
-    __nv_fp4x4_e2m1 q1_lo(make_float4(vals[4] * s, vals[12] * s, vals[5] * s, vals[13] * s));
-    __nv_fp4x4_e2m1 q1_hi(make_float4(vals[6] * s, vals[14] * s, vals[7] * s, vals[15] * s));
+    const float4 f0_lo = linear_nibbles
+        ? make_float4(vals[0]  * s, vals[1]  * s, vals[2]  * s, vals[3]  * s)
+        : make_float4(vals[0]  * s, vals[8]  * s, vals[1]  * s, vals[9]  * s);
+    const float4 f0_hi = linear_nibbles
+        ? make_float4(vals[4]  * s, vals[5]  * s, vals[6]  * s, vals[7]  * s)
+        : make_float4(vals[2]  * s, vals[10] * s, vals[3]  * s, vals[11] * s);
+    const float4 f1_lo = linear_nibbles
+        ? make_float4(vals[8]  * s, vals[9]  * s, vals[10] * s, vals[11] * s)
+        : make_float4(vals[4]  * s, vals[12] * s, vals[5]  * s, vals[13] * s);
+    const float4 f1_hi = linear_nibbles
+        ? make_float4(vals[12] * s, vals[13] * s, vals[14] * s, vals[15] * s)
+        : make_float4(vals[6]  * s, vals[14] * s, vals[7]  * s, vals[15] * s);
+
+    __nv_fp4x4_e2m1 q0_lo(f0_lo);
+    __nv_fp4x4_e2m1 q0_hi(f0_hi);
+    __nv_fp4x4_e2m1 q1_lo(f1_lo);
+    __nv_fp4x4_e2m1 q1_hi(f1_hi);
 
     const char2 q0_lo_c = *reinterpret_cast<char2 *>(&q0_lo);
     const char2 q0_hi_c = *reinterpret_cast<char2 *>(&q0_hi);
@@ -329,10 +343,17 @@ static __device__ __forceinline__ uint8_t quantize_nvfp4_subblock(
     const float inv_scale = subblock_scale > 0.0f ? 0.5f / subblock_scale : 0.0f;
 #pragma unroll
     for (int k = 0; k < QK_NVFP4_SUB / 4; ++k) {
-        q0 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 0] * inv_col_scale, inv_scale)) << (8 * k);
-        q0 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 8] * inv_col_scale, inv_scale)) << (8 * k + 4);
-        q1 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 4] * inv_col_scale, inv_scale)) << (8 * k);
-        q1 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 12] * inv_col_scale, inv_scale)) << (8 * k + 4);
+        if constexpr (linear_nibbles) {
+            q0 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[2*k + 0] * inv_col_scale, inv_scale)) << (8 * k);
+            q0 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[2*k + 1] * inv_col_scale, inv_scale)) << (8 * k + 4);
+            q1 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[2*k + 8] * inv_col_scale, inv_scale)) << (8 * k);
+            q1 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[2*k + 9] * inv_col_scale, inv_scale)) << (8 * k + 4);
+        } else {
+            q0 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 0] * inv_col_scale, inv_scale)) << (8 * k);
+            q0 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 8] * inv_col_scale, inv_scale)) << (8 * k + 4);
+            q1 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 4] * inv_col_scale, inv_scale)) << (8 * k);
+            q1 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 12] * inv_col_scale, inv_scale)) << (8 * k + 4);
+        }
     }
 #endif // CUDART_VERSION >= 12080
 
@@ -341,7 +362,7 @@ static __device__ __forceinline__ uint8_t quantize_nvfp4_subblock(
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
-template <typename src_t, bool scatter, bool use_aligned_float8>
+template <typename src_t, bool scatter, bool use_aligned_float8, bool linear_nibbles = false>
 static __global__ void quantize_mmq_nvfp4(
         const src_t * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy, float * __restrict__ scale,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -436,7 +457,7 @@ static __global__ void quantize_mmq_nvfp4(
 
         uint32_t q0;
         uint32_t q1;
-        const uint8_t fp8_code = quantize_nvfp4_subblock(vals, row_scale, q0, q1);
+        const uint8_t fp8_code = quantize_nvfp4_subblock<linear_nibbles>(vals, row_scale, q0, q1);
 
         if constexpr (scatter) {
 #pragma unroll
@@ -465,9 +486,9 @@ static __global__ void quantize_mmq_nvfp4(
 }
 
 // quantize values in the format mxfp4 is stored which is interleaved nibbles
-// i.e. a block a0-a31 is represented as a0a16,a1a17 ...a15a31
+// i.e. a block a0-a31 is represented as a0a16,a1a17 ...a15a31 (or linear a0a1,a2a3 ... when linear_nibbles=true)
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
-template <typename src_t, bool scatter>
+template <typename src_t, bool scatter, bool linear_nibbles = false>
 static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
                                           const int32_t * __restrict__ ids,
                                           void * __restrict__ vy,
@@ -533,10 +554,10 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
 #if CUDART_VERSION >= 12080
         const float scaled_val = xi * inv_s;
 
-        const float val0 = ggml_cuda_shfl(scaled_val, base, WARP_SIZE);
-        const float val1 = ggml_cuda_shfl(scaled_val, base + 16, WARP_SIZE);
-        const float val2 = ggml_cuda_shfl(scaled_val, base + 1, WARP_SIZE);
-        const float val3 = ggml_cuda_shfl(scaled_val, base + 17, WARP_SIZE);
+        const float val0 = ggml_cuda_shfl(scaled_val, linear_nibbles ? (group_id * 4 + 0) : (base + 0),  WARP_SIZE);
+        const float val1 = ggml_cuda_shfl(scaled_val, linear_nibbles ? (group_id * 4 + 1) : (base + 16), WARP_SIZE);
+        const float val2 = ggml_cuda_shfl(scaled_val, linear_nibbles ? (group_id * 4 + 2) : (base + 1),  WARP_SIZE);
+        const float val3 = ggml_cuda_shfl(scaled_val, linear_nibbles ? (group_id * 4 + 3) : (base + 17), WARP_SIZE);
 
         __nv_fp4x4_e2m1 fp4_packed(make_float4(val0, val1, val2, val3));
         packed[b] = *(char2 *) &fp4_packed;
@@ -544,10 +565,10 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
         // Fallback: manual FP4 conversion using LUT
         const uint8_t q_val = ggml_cuda_float_to_fp4_e2m1(xi, inv_s);
 
-        const uint8_t q_lo_0 = ggml_cuda_shfl(q_val, base,      WARP_SIZE);
-        const uint8_t q_lo_1 = ggml_cuda_shfl(q_val, base + 1,  WARP_SIZE);
-        const uint8_t q_hi_0 = ggml_cuda_shfl(q_val, base + 16, WARP_SIZE);
-        const uint8_t q_hi_1 = ggml_cuda_shfl(q_val, base + 17, WARP_SIZE);
+        const uint8_t q_lo_0 = ggml_cuda_shfl(q_val, linear_nibbles ? (group_id * 4 + 0) : (base + 0),  WARP_SIZE);
+        const uint8_t q_hi_0 = ggml_cuda_shfl(q_val, linear_nibbles ? (group_id * 4 + 1) : (base + 16), WARP_SIZE);
+        const uint8_t q_lo_1 = ggml_cuda_shfl(q_val, linear_nibbles ? (group_id * 4 + 2) : (base + 1),  WARP_SIZE);
+        const uint8_t q_hi_1 = ggml_cuda_shfl(q_val, linear_nibbles ? (group_id * 4 + 3) : (base + 17), WARP_SIZE);
 
         char2 q;
         q.x = (q_hi_0 << 4) | q_lo_0;
@@ -1250,18 +1271,32 @@ template <typename src_t>
 static void quantize_scatter_mmq_fp4_cuda(
         const src_t * x, const int32_t * ids_src1_inv, void * vy, float * scale, const ggml_type type_src0, const bool use_aligned_float8,
         const int64_t ne00, const int64_t stride_token, const int64_t ne0,
-        const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used, cudaStream_t stream) {
+        const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used, cudaStream_t stream, const bool linear_nibbles) {
     GGML_ASSERT(ne0 > 0);
     if (type_src0 == GGML_TYPE_NVFP4) {
         GGML_ASSERT(scale);
         GGML_ASSERT(ne00 % QK_NVFP4 == 0);
         const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
         const dim3 num_blocks(n_tokens, 1, 1);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (linear_nibbles) {
+            if (use_aligned_float8) {
+                quantize_mmq_nvfp4<src_t, true, true, true><<<num_blocks, block_size, 0, stream>>>(
+                    x, ids_src1_inv, vy, scale, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/nrows_dst, /*ne2=*/1, n_expert_used);
+            } else {
+                quantize_mmq_nvfp4<src_t, true, false, true><<<num_blocks, block_size, 0, stream>>>(
+                    x, ids_src1_inv, vy, scale, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/nrows_dst, /*ne2=*/1, n_expert_used);
+            }
+            return;
+        }
+#else
+        GGML_UNUSED(linear_nibbles);
+#endif
         if (use_aligned_float8) {
-            quantize_mmq_nvfp4<src_t, true, true><<<num_blocks, block_size, 0, stream>>>(
+            quantize_mmq_nvfp4<src_t, true, true, false><<<num_blocks, block_size, 0, stream>>>(
                 x, ids_src1_inv, vy, scale, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/nrows_dst, /*ne2=*/1, n_expert_used);
         } else {
-            quantize_mmq_nvfp4<src_t, true, false><<<num_blocks, block_size, 0, stream>>>(
+            quantize_mmq_nvfp4<src_t, true, false, false><<<num_blocks, block_size, 0, stream>>>(
                 x, ids_src1_inv, vy, scale, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/nrows_dst, /*ne2=*/1, n_expert_used);
         }
     } else {
@@ -1271,7 +1306,16 @@ static void quantize_scatter_mmq_fp4_cuda(
         const int64_t block_num_y = (ne0 + vals_per_block - 1) / vals_per_block;
         const dim3 block_size(WARP_SIZE, nwarps, 1);
         const dim3 num_blocks(n_tokens, block_num_y, 1);
-        quantize_mmq_mxfp4<src_t, true><<<num_blocks, block_size, 0, stream>>>(
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (linear_nibbles) {
+            quantize_mmq_mxfp4<src_t, true, true><<<num_blocks, block_size, 0, stream>>>(
+                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
+            return;
+        }
+#else
+        GGML_UNUSED(linear_nibbles);
+#endif
+        quantize_mmq_mxfp4<src_t, true, false><<<num_blocks, block_size, 0, stream>>>(
             x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
     }
 }
@@ -1279,10 +1323,10 @@ static void quantize_scatter_mmq_fp4_cuda(
 void quantize_scatter_mmq_fp4_cuda(
         const void * x, const ggml_type type_src1, const int32_t * ids_src1_inv, void * vy, float * scale, const ggml_type type_src0,
         const bool use_aligned_float8, const int64_t ne00, const int64_t stride_token, const int64_t ne0,
-        const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used, cudaStream_t stream) {
+        const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used, cudaStream_t stream, const bool linear_nibbles) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
         quantize_scatter_mmq_fp4_cuda(x_t, ids_src1_inv, vy, scale, type_src0, use_aligned_float8, ne00, stride_token, ne0,
-            n_tokens, nrows_dst, n_expert_used, stream);
+            n_tokens, nrows_dst, n_expert_used, stream, linear_nibbles);
     });
 }
 
@@ -1290,7 +1334,7 @@ template <typename src_t>
 static void quantize_mmq_fp4_cuda(
         const src_t * x, const int32_t * ids, void * vy, float * scale, const ggml_type type_src0, const bool use_aligned_float8,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream, const bool linear_nibbles) {
     GGML_ASSERT(type_src0 == GGML_TYPE_MXFP4 || type_src0 == GGML_TYPE_NVFP4);
     GGML_ASSERT(ne0 > 0);
 
@@ -1299,11 +1343,25 @@ static void quantize_mmq_fp4_cuda(
         GGML_ASSERT(ne00 % QK_NVFP4 == 0);
         const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
         const dim3 num_blocks(ne1, ne2 * ne3, 1);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (linear_nibbles) {
+            if (use_aligned_float8) {
+                quantize_mmq_nvfp4<src_t, false, true, true><<<num_blocks, block_size, 0, stream>>>(
+                    x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+            } else {
+                quantize_mmq_nvfp4<src_t, false, false, true><<<num_blocks, block_size, 0, stream>>>(
+                    x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+            }
+            return;
+        }
+#else
+        GGML_UNUSED(linear_nibbles);
+#endif
         if (use_aligned_float8) {
-            quantize_mmq_nvfp4<src_t, false, true><<<num_blocks, block_size, 0, stream>>>(
+            quantize_mmq_nvfp4<src_t, false, true, false><<<num_blocks, block_size, 0, stream>>>(
                 x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
         } else {
-            quantize_mmq_nvfp4<src_t, false, false><<<num_blocks, block_size, 0, stream>>>(
+            quantize_mmq_nvfp4<src_t, false, false, false><<<num_blocks, block_size, 0, stream>>>(
                 x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
         }
     } else {
@@ -1317,15 +1375,23 @@ static void quantize_mmq_fp4_cuda(
         const dim3    num_blocks(ne1, block_num_y, ne2 * ne3);
         const dim3    block_size(WARP_SIZE, nwarps, 1);
 
-        quantize_mmq_mxfp4<src_t, false><<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (linear_nibbles) {
+            quantize_mmq_mxfp4<src_t, false, true><<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+            return;
+        }
+#else
+        GGML_UNUSED(linear_nibbles);
+#endif
+        quantize_mmq_mxfp4<src_t, false, false><<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
     }
 }
 
 void quantize_mmq_fp4_cuda(
         const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, float * scale, const ggml_type type_src0,
         const bool use_aligned_float8, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream, const bool linear_nibbles) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
-        quantize_mmq_fp4_cuda(x_t, ids, vy, scale, type_src0, use_aligned_float8, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
+        quantize_mmq_fp4_cuda(x_t, ids, vy, scale, type_src0, use_aligned_float8, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream, linear_nibbles);
     });
 }

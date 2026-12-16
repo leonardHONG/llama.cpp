@@ -106,3 +106,9 @@ template <ggml_type type> struct ggml_cuda_float_type;
 template <> struct ggml_cuda_float_type<GGML_TYPE_F32>  { typedef float       type; };
 template <> struct ggml_cuda_float_type<GGML_TYPE_BF16> { typedef nv_bfloat16 type; };
 template <ggml_type type> using ggml_cuda_float_type_t = typename ggml_cuda_float_type<type>::type;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+void ggml_cuda_blockscaled_copy_weight(
+        const ggml_tensor * tensor, void * staging, size_t offset, size_t size,
+        size_t n_copies, size_t stride_tensor, bool upload, cudaStream_t stream);
+#endif

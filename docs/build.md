@@ -319,6 +319,10 @@ NVFP4 and MXFP4 layers marked as W4A16 request 8-bit activations, so on Blackwel
 
 For dense NVFP4 layers with batches of up to 24 tokens on Blackwell GPUs with compute capability 12.x (RTX 50xx, RTX PRO Blackwell, DGX Spark), the few-row MMQ path uses W4A8 at every batch size, so that the precision of a decode batch does not depend on how many sequences or draft tokens it holds. With `q4` it uses W4A4 from 6 tokens (DGX Spark: 8 tokens). MoE experts and the dense layers that the few-row MMQ path does not support keep MMVQ (W4A8) up to 8 tokens and MMQ above.
 
+#### GGML_CUDA_REPACK
+
+Enable (`1`) or disable (`0`, default) automatic CUDA weight repacking (`CUDA{i}_Repacked`) for block-scaled quantization formats (`NVFP4` and `MXFP4`). Uses an expert-major 128B-aligned linear nibble layout with 128x4 swizzled scales.
+
 ### Unified Memory
 
 The environment variable `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1` can be used to enable unified memory in Linux. This allows swapping to system RAM instead of crashing when the GPU VRAM is exhausted. In Windows this setting is available in the NVIDIA control panel as `System Memory Fallback`.

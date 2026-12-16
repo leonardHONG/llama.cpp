@@ -115,7 +115,7 @@ static ggml_prec ggml_cuda_mmq_get_prec_env() {
 }
 
 // GGML_CUDA_MMQ_PREC if set, else the src1 precision requested by the graph
-static ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
+ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
     static const ggml_prec prec_env = ggml_cuda_mmq_get_prec_env();
     return prec_env != GGML_PREC_UNDEFINED ? prec_env : prec_requested;
 }
@@ -137,6 +137,18 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
         return GGML_PREC_Q8;
     }
     return GGML_PREC_Q4;
+}
+
+bool ggml_cuda_repacked_prefer_mmq_fp4(const ggml_tensor * src0, const ggml_prec prec_requested, const int cc, const int64_t ncols) {
+    if (src0->type != GGML_TYPE_NVFP4 || !blackwell_mma_available(cc) ||
+            src0->ne[0] < 8 * QK_K || src0->ne[0] % (2 * QK_K) != 0) {
+        return false;
+    }
+    if (ncols < (cc == GGML_CUDA_CC_GB10 ? 8 : 6)) {
+        return false;
+    }
+    return ggml_cuda_mmq_get_prec_src1(
+        src0->type, prec_requested == GGML_PREC_UNDEFINED ? GGML_PREC_Q8 : prec_requested, cc) == GGML_PREC_Q4;
 }
 
 // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
@@ -222,7 +234,7 @@ void ggml_cuda_mul_mat_q(
 
     // If src0 (or the fused gate weight) is a temporary compute buffer, clear any potential padding.
     for (const ggml_tensor * t : { src0, gate }) {
-        if (t && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        if (t && !ggml_cuda_is_repacked(t) && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
             const size_t size_data  = ggml_nbytes(t);
             const size_t size_alloc = ggml_backend_buffer_get_alloc_size(t->buffer, t);
             if (size_alloc > size_data) {
@@ -235,12 +247,36 @@ void ggml_cuda_mul_mat_q(
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
 
-    const int64_t s01 = src0->nb[1] / ts_src0;
+    int64_t       s01 = src0->nb[1] / ts_src0;
     const int64_t s1  =  dst->nb[1] / ts_dst;
-    const int64_t s02 = src0->nb[2] / ts_src0;
+    int64_t       s02 = src0->nb[2] / ts_src0;
     const int64_t s2  =  dst->nb[2] / ts_dst;
-    const int64_t s03 = src0->nb[3] / ts_src0;
+    int64_t       s03 = src0->nb[3] / ts_src0;
     const int64_t s3  =  dst->nb[3] / ts_dst;
+
+    ggml_cuda_mmq_repacked_args repack_args = {};
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_is_repacked(src0)) {
+        ggml_cuda_blockscaled_layout weight;
+        GGML_ASSERT(ggml_cuda_blockscaled_layout_init(src0, weight));
+        src0_d = weight.values;
+        s01    = int64_t(weight.row_bytes_values);
+        s02    = 0;
+        s03    = 0;
+        repack_args.x_scales            = weight.scales;
+        repack_args.slice_stride        = weight.slice_stride;
+        repack_args.scale_blocks_padded = weight.scale_blocks_padded;
+        if (gate) {
+            ggml_cuda_blockscaled_layout gate_weight;
+            GGML_ASSERT(ggml_cuda_blockscaled_layout_init(gate, gate_weight));
+            GGML_ASSERT(gate_weight.slice_stride == weight.slice_stride &&
+                        gate_weight.row_bytes_values == weight.row_bytes_values &&
+                        gate_weight.scale_blocks_padded == weight.scale_blocks_padded);
+            fusion_device.gate      = gate_weight.values;
+            repack_args.gate_scales = gate_weight.scales;
+        }
+    }
+#endif
 
     const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
 
@@ -296,7 +332,7 @@ void ggml_cuda_mul_mat_q(
                 const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
                 static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
                 quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
-                                        ne11, ne12, ne13, stream);
+                                        ne11, ne12, ne13, stream, /*linear_nibbles=*/repack_args.x_scales != nullptr);
 
             } else {
                 quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
@@ -317,7 +353,7 @@ void ggml_cuda_mul_mat_q(
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
-            ntj, J_best, fusion_device};
+            ntj, J_best, fusion_device, repack_args};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }
@@ -369,12 +405,13 @@ void ggml_cuda_mul_mat_q(
         if (use_native_fp4) {
             static constexpr size_t align_float8 = 32;
             const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
+            const bool linear_nibbles = repack_args.x_scales != nullptr;
             if (dedup_bcast) {
                 quantize_scatter_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10,
-                                        /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
+                                        /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream, linear_nibbles);
             } else {
                 quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
-                                        ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+                                        ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream, linear_nibbles);
             }
         } else if (dedup_bcast) {
             quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
@@ -398,7 +435,7 @@ void ggml_cuda_mul_mat_q(
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ntj, J_best, fusion_device};
+        ntj, J_best, fusion_device, repack_args};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }

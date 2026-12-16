@@ -95,7 +95,8 @@ void quantize_mmq_fp4_cuda(const void *    x,
                              int64_t         ne1,
                              int64_t         ne2,
                              int64_t         ne3,
-                             cudaStream_t    stream);
+                             cudaStream_t    stream,
+                             bool            linear_nibbles = false);
 
 // quantize each token once and scatter the block to its compact rows (via the inverse map)
 void quantize_scatter_mmq_fp4_cuda(const void *    x,
@@ -111,7 +112,8 @@ void quantize_scatter_mmq_fp4_cuda(const void *    x,
                                    int64_t         n_tokens,
                                    int64_t         nrows_dst,
                                    int             n_expert_used,
-                                   cudaStream_t    stream);
+                                   cudaStream_t    stream,
+                                   bool            linear_nibbles = false);
 
 void quantize_scatter_mmq_q8_1_cuda(const void *    x,
                                     ggml_type       type_src1,

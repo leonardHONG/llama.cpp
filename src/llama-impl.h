@@ -107,3 +107,6 @@ std::string llama_format_tensor_shape(const struct ggml_tensor * t);
 
 // arrays are rendered only until the result is longer than max_len
 std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i, size_t max_len = SIZE_MAX);
+
+struct ggml_backend_buffer_type;
+bool llama_buft_is_extra(ggml_backend_buffer_type * buft);

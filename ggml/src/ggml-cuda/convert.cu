@@ -5,8 +5,10 @@
 #include "common-math.cuh"
 #include "convert.cuh"
 #include "dequantize.cuh"
+#include "quantize-types.cuh"
 
 #include <cstdint>
+#include <type_traits>
 
 #define CUDA_Q8_0_NE_ALIGN 2048
 
@@ -797,3 +799,156 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
             return nullptr;
     }
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <typename block_t, bool upload>
+static __device__ __forceinline__ void transfer_blockscaled_block(
+        uint8_t * base, block_t & blk, const ggml_cuda_blockscaled_layout & layout, size_t block_idx) {
+    const size_t blocks_per_slice = size_t(layout.rows) * size_t(layout.k_blocks);
+    const int    slice            = int(block_idx / blocks_per_slice);
+    const size_t rem              = block_idx % blocks_per_slice;
+    const int    row              = int(rem / size_t(layout.k_blocks));
+    const int    col              = int(rem % size_t(layout.k_blocks));
+
+    uint8_t * slice_base = base + size_t(slice) * layout.slice_stride;
+    if constexpr (std::is_same_v<block_t, block_nvfp4>) {
+        uint8_t * val_ptr   = slice_base + size_t(row) * layout.row_bytes_values + size_t(col) * (QK_NVFP4 / 2);
+        uint8_t * scale_ptr = slice_base + layout.offset_scales_slice +
+            ggml_cuda_blockscaled_scale_offset(row, 4 * col, layout.scale_blocks_padded);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if constexpr (upload) {
+                ggml_cuda_nvfp4_ggml_to_linear_subblock(blk.qs + 8 * s, val_ptr + 8 * s);
+            } else {
+                ggml_cuda_nvfp4_linear_to_ggml_subblock(val_ptr + 8 * s, blk.qs + 8 * s);
+            }
+        }
+        if constexpr (upload) {
+            memcpy(scale_ptr, blk.d, sizeof(blk.d));
+        } else {
+            memcpy(blk.d, scale_ptr, sizeof(blk.d));
+        }
+    } else {
+        uint8_t * val_ptr   = slice_base + size_t(row) * layout.row_bytes_values + size_t(col) * (QK_MXFP4 / 2);
+        uint8_t * scale_ptr = slice_base + layout.offset_scales_slice +
+            ggml_cuda_blockscaled_scale_offset(row, col, layout.scale_blocks_padded);
+        if constexpr (upload) {
+            ggml_cuda_mxfp4_ggml_to_linear_block(blk.qs, val_ptr);
+            *scale_ptr = blk.e;
+        } else {
+            ggml_cuda_mxfp4_linear_to_ggml_block(val_ptr, blk.qs);
+            blk.e = *scale_ptr;
+        }
+    }
+}
+
+template <typename block_t, bool upload>
+static __global__ void copy_blockscaled_aligned_2d(
+        uint8_t * base, block_t * staging, ggml_cuda_blockscaled_layout layout,
+        size_t first_block, size_t blocks_per_copy, size_t total_blocks, size_t stride_blocks) {
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total_blocks; idx += stride) {
+        const size_t block_idx = first_block + (idx / blocks_per_copy) * stride_blocks + (idx % blocks_per_copy);
+        transfer_blockscaled_block<block_t, upload>(base, staging[idx], layout, block_idx);
+    }
+}
+
+template <typename block_t, bool upload>
+static __global__ void copy_blockscaled_byte_range(
+        uint8_t * base, uint8_t * staging, ggml_cuda_blockscaled_layout layout,
+        size_t offset, size_t size, size_t first_blk, size_t n_blks) {
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    for (size_t tid = size_t(blockIdx.x) * blockDim.x + threadIdx.x; tid < n_blks; tid += stride) {
+        const size_t b          = first_blk + tid;
+        const size_t blk_begin  = b * sizeof(block_t);
+        const size_t blk_end    = blk_begin + sizeof(block_t);
+        const size_t copy_begin = blk_begin > offset ? blk_begin : offset;
+        const size_t copy_end   = blk_end < (offset + size) ? blk_end : (offset + size);
+        const size_t nbytes     = copy_end - copy_begin;
+
+        block_t blk;
+        if constexpr (upload) {
+            if (nbytes == sizeof(block_t)) {
+                memcpy(&blk, staging + (copy_begin - offset), sizeof(block_t));
+            } else {
+                transfer_blockscaled_block<block_t, false>(base, blk, layout, b);
+                memcpy(reinterpret_cast<uint8_t *>(&blk) + (copy_begin - blk_begin),
+                       staging + (copy_begin - offset), nbytes);
+            }
+            transfer_blockscaled_block<block_t, true>(base, blk, layout, b);
+        } else {
+            transfer_blockscaled_block<block_t, false>(base, blk, layout, b);
+            memcpy(staging + (copy_begin - offset),
+                   reinterpret_cast<const uint8_t *>(&blk) + (copy_begin - blk_begin), nbytes);
+        }
+    }
+}
+
+template <typename block_t>
+static void launch_copy_blockscaled(
+        uint8_t * base, uint8_t * staging, const ggml_cuda_blockscaled_layout & layout,
+        size_t offset, size_t size, size_t n_copies, size_t stride_tensor, bool upload, cudaStream_t stream) {
+    constexpr unsigned int threads  = 256;
+    constexpr size_t       max_grid = 65535;
+    const bool aligned = (offset % sizeof(block_t) == 0) && (size % sizeof(block_t) == 0) &&
+        (n_copies <= 1 || stride_tensor % sizeof(block_t) == 0);
+
+    if (aligned) {
+        const size_t first_block     = offset / sizeof(block_t);
+        const size_t blocks_per_copy = size / sizeof(block_t);
+        const size_t total_blocks    = blocks_per_copy * n_copies;
+        const size_t stride_blocks   = n_copies <= 1 ? blocks_per_copy : (stride_tensor / sizeof(block_t));
+        const size_t n_grid          = (total_blocks - 1) / threads + 1;
+        const unsigned int grid      = unsigned(n_grid > max_grid ? max_grid : n_grid);
+        if (upload) {
+            copy_blockscaled_aligned_2d<block_t, true><<<grid, threads, 0, stream>>>(
+                base, reinterpret_cast<block_t *>(staging), layout, first_block, blocks_per_copy, total_blocks, stride_blocks);
+        } else {
+            copy_blockscaled_aligned_2d<block_t, false><<<grid, threads, 0, stream>>>(
+                base, reinterpret_cast<block_t *>(staging), layout, first_block, blocks_per_copy, total_blocks, stride_blocks);
+        }
+        return;
+    }
+
+    for (size_t c = 0; c < n_copies; ++c) {
+        const size_t cur_off    = offset + c * stride_tensor;
+        uint8_t *    cur_stage  = staging + c * size;
+        const size_t first_blk  = cur_off / sizeof(block_t);
+        const size_t last_blk   = (cur_off + size - 1) / sizeof(block_t);
+        const size_t n_blks     = last_blk - first_blk + 1;
+        const size_t n_grid     = (n_blks - 1) / threads + 1;
+        const unsigned int grid = unsigned(n_grid > max_grid ? max_grid : n_grid);
+        if (upload) {
+            copy_blockscaled_byte_range<block_t, true><<<grid, threads, 0, stream>>>(
+                base, cur_stage, layout, cur_off, size, first_blk, n_blks);
+        } else {
+            copy_blockscaled_byte_range<block_t, false><<<grid, threads, 0, stream>>>(
+                base, cur_stage, layout, cur_off, size, first_blk, n_blks);
+        }
+    }
+}
+
+void ggml_cuda_blockscaled_copy_weight(
+        const ggml_tensor * tensor, void * staging, size_t offset, size_t size,
+        size_t n_copies, size_t stride_tensor, bool upload, cudaStream_t stream) {
+    ggml_cuda_blockscaled_layout layout;
+    GGML_ASSERT(ggml_cuda_blockscaled_layout_init(tensor, layout));
+    const size_t tensor_size = ggml_nbytes(tensor);
+    GGML_ASSERT(layout.values != nullptr && staging != nullptr && size > 0 && n_copies > 0);
+    GGML_ASSERT(offset <= tensor_size && size <= tensor_size - offset);
+    GGML_ASSERT(n_copies <= 1 || stride_tensor == 0 ||
+        n_copies - 1 <= (tensor_size - offset - size) / stride_tensor);
+    GGML_ASSERT(n_copies <= tensor_size / size);
+
+    uint8_t * base  = reinterpret_cast<uint8_t *>(const_cast<char *>(layout.values));
+    uint8_t * stage = static_cast<uint8_t *>(staging);
+    if (layout.type == GGML_TYPE_NVFP4) {
+        launch_copy_blockscaled<block_nvfp4>(base, stage, layout, offset, size, n_copies, stride_tensor, upload, stream);
+    } else if (layout.type == GGML_TYPE_MXFP4) {
+        launch_copy_blockscaled<block_mxfp4>(base, stage, layout, offset, size, n_copies, stride_tensor, upload, stream);
+    } else {
+        GGML_ABORT("unsupported block-scaled repack type");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
