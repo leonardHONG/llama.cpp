@@ -6,9 +6,11 @@
 #include "fusion.cuh"
 #include "fwht.cuh"
 #include "getrows.cuh"
+#include "mmq-cutlass.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "moe-cutlass.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -458,6 +460,23 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
             return fold;
         }
+#ifdef GGML_CUDA_CUTLASS
+        if (ggml_cuda_cutlass_enabled() && src0->type == GGML_TYPE_NVFP4 && blackwell_mma_available(cc)) {
+            if (dst->type != GGML_TYPE_F32) {
+                bool cutlass_ok = false;
+                ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
+                    cutlass_ok = ggml_cuda_mul_mat_cutlass(ctx, dst, nullptr, nullptr, dst_f32);
+                    if (!cutlass_ok) {
+                        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst_f32, scale_fold ? &fusion : nullptr);
+                    }
+                });
+                return cutlass_ok ? (ggml_get_src_scale(dst, 0) != nullptr) : scale_fold;
+            }
+            if (ggml_cuda_mul_mat_cutlass(ctx, dst, nullptr, nullptr)) {
+                return ggml_get_src_scale(dst, 0) != nullptr;
+            }
+        }
+#endif
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
@@ -627,6 +646,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         if (ggml_cuda_is_repacked(src0)) {
+#ifdef GGML_CUDA_CUTLASS
+            if (ggml_cuda_mul_mat_id_cutlass(ctx, dst)) {
+                return ggml_get_src_scale(dst, 0) != nullptr;
+            }
+#endif
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
             return scale_fold;
         }

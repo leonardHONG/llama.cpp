@@ -330,6 +330,7 @@ struct ggml_cuda_blockscaled_layout {
     const char *    values              = nullptr;
     const uint8_t * scales              = nullptr;
     int             k                   = 0;
+    int             k_padded            = 0;
     int             rows                = 0;
     int             slices              = 0;
     int             first_slice         = 0;
@@ -340,6 +341,14 @@ struct ggml_cuda_blockscaled_layout {
     size_t          slice_stride        = 0;
     size_t          size_allocation     = 0;
     bool            has_padding         = false;
+
+    __host__ __device__ const uint8_t * slice_values(int slice) const {
+        return reinterpret_cast<const uint8_t *>(values) + size_t(slice) * slice_stride;
+    }
+
+    __host__ __device__ const uint8_t * slice_scales(int slice) const {
+        return scales + size_t(slice) * slice_stride;
+    }
 };
 
 static inline bool ggml_cuda_blockscaled_layout_init(
@@ -430,6 +439,7 @@ static inline bool ggml_cuda_blockscaled_layout_init(
 
     layout.type                = root->type;
     layout.k                   = k;
+    layout.k_padded            = k_padded;
     layout.rows                = rows;
     layout.slices              = slices;
     layout.first_slice         = first_slice;

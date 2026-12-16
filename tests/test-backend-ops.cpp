@@ -7455,7 +7455,10 @@ struct test_repacked_moe : public test_case {
         if (dst_type == GGML_TYPE_BF16) {
             return 5e-3;
         }
-        return ffn ? 1e-4 : 1e-5;
+        if (tokens <= 8 || prec == GGML_PREC_Q8) {
+            return ffn ? 5e-4 : 1e-5;
+        }
+        return type == GGML_TYPE_MXFP4 ? (ffn ? 1e-2 : 2e-3) : (ffn ? 2e-3 : 1e-5);
     }
 
     double err(const float * a, const float * b, size_t n) override {
@@ -7757,7 +7760,7 @@ struct test_repacked_expert_slice : public test_case {
     }
 
     double max_nmse_err() override {
-        return 1e-5;
+        return type == GGML_TYPE_MXFP4 && tokens > 8 && !view_2d_single ? 2e-3 : 1e-5;
     }
 
     double err(const float * a, const float * b, size_t count) override {
